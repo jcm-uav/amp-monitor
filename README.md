@@ -33,6 +33,14 @@ permite vibración desde el navegador; sí suenan el zumbido y la voz.
 Al encender la fuente con la app abierta no hay falsas alarmas: se "arma" tras 3 s con el voltaje en
 rango. Una lectura nueva debe repetirse en 2 fotogramas seguidos para aceptarse (filtra errores sueltos).
 
+## Zoom
+
+- **Zoom automático** (activado por defecto): la app localiza la pantalla y lee un recorte a la resolución
+  nativa de la cámara, como si hiciera zoom sobre el medidor. Por eso no hace falta llenar el cuadro con él.
+- **Zoom de la cámara**: si el teléfono lo permite aparece un deslizador (también funciona pellizcando el video).
+- Si no lee, el estado muestra el ancho de la pantalla en píxeles; por debajo de ~250 px acércate o sube el zoom.
+- **Diagnóstico → Guardar fotograma** guarda una imagen sin recuadros de lo que ve la cámara.
+
 ## Cómo lee la pantalla
 
 No usa OCR genérico: localiza el rectángulo azul de la LCD, lo endereza, ajusta la rejilla de
@@ -52,5 +60,6 @@ node test/e2e.js         # navegador real con cámara simulada (requiere Playwri
 
 - Validado con 5 fotos reales de tu medidor y con una LCD sintética; **aún no con la cámara en vivo**.
 - Los dígitos 6, 7 y 9 no aparecían en las fotos: se usan formas estándar (si fallan, enséñalos).
+- El borde del recuadro verde/amarillo es solo guía visual; no afecta a la lectura.
 - Un pico más corto que el refresco de la LCD (~0,3–0,5 s) solo se ve vía `Ap`/`Wp`/`Vm`.
 - Si la NicePower entra en límite de 1 A, el voltaje se hundirá al arrancar el motor: la app lo avisará.

@@ -25,7 +25,7 @@
   .pill { font-size: .78rem; padding: 4px 10px; border-radius: 999px; background: #1b2740; color: var(--muted); white-space: nowrap; }
   .pill.ok { background: #0f3a2c; color: var(--ok); } .pill.bad { background: #4a1d1d; color: var(--bad); } .pill.warn { background: #4a3a10; color: var(--warn); }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 12px; margin-bottom: 12px; }
-  .cam { position: relative; background: #000; border-radius: 10px; overflow: hidden; min-height: 150px; }
+  .cam { touch-action: none; position: relative; background: #000; border-radius: 10px; overflow: hidden; min-height: 150px; }
   .cam video { display: block; width: 100%; height: auto; max-height: 52vh; object-fit: contain; background: #000; }
   .cam canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
   .cam .hint { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 16px; color: var(--muted); font-size: .92rem; }
@@ -82,6 +82,12 @@
     <canvas id="overlay"></canvas>
     <div id="camHint" class="hint">Apoya el teléfono frente al medidor, con la pantalla azul completa dentro del cuadro y bien enfocada. No importa si está girado.</div>
   </div>
+  <div class="row" id="zoomRow" style="display:none;align-items:center;gap:10px">
+    <span class="note" style="flex:0 0 auto">🔍 Zoom</span>
+    <input type="range" id="zoom" min="1" max="1" step="0.1" value="1" style="flex:1 1 140px;min-height:32px">
+    <b id="zoomVal" style="flex:0 0 auto;min-width:3.2em;text-align:right">1.0×</b>
+  </div>
+  <label class="chk"><input type="checkbox" id="optAutoZoom"> Zoom automático sobre la pantalla del medidor</label>
   <div class="row">
     <button id="btnStart" class="primary">▶ Iniciar cámara</button>
     <button id="btnStop" disabled>■ Detener</button>
@@ -161,7 +167,8 @@
     <canvas id="diag" width="800" height="170"></canvas>
     <pre id="diagText">--</pre>
     <p class="note">Si un carácter se lee mal, tócalo en la imagen y escribe cuál es: la app lo aprende y lo guarda.</p>
-    <div class="row"><button id="btnForget">Olvidar caracteres aprendidos</button></div>
+    <div class="row"><button id="btnFrame">📸 Guardar fotograma de la cámara</button><button id="btnForget">Olvidar caracteres aprendidos</button></div>
+    <p class="note">Si la app no lee tu medidor, guarda un fotograma (sin recuadros) y compártelo para ajustar el lector.</p>
   </div>
 </details>
 
@@ -177,7 +184,7 @@ const LS = {
 };
 
 // ------------------------------------------------------------------ ajustes
-const OPT_DEFAULTS = { sound: true, voice: true, vibrate: true, emailOn: false, emailUrl: '', emailKey: '' };
+const OPT_DEFAULTS = { sound: true, voice: true, vibrate: true, emailOn: false, emailUrl: '', emailKey: '', autoZoom: true };
 const settings = Object.assign({}, OPT_DEFAULTS, AmpMonitor.DEFAULTS, LS.get('amp.settings', {}));
 const monitor = AmpMonitor.createMonitor(settings);
 MeterReader.setCustomTemplates(LS.get('amp.templates', []));
@@ -187,7 +194,7 @@ function applySettingsToForm() {
   NUM_FIELDS.forEach(k => { $(k).value = settings[k]; });
   $('optSound').checked = settings.sound; $('optVoice').checked = settings.voice;
   $('optVibrate').checked = settings.vibrate; $('optJumps').checked = settings.checkJumps;
-  $('optEmail').checked = settings.emailOn; $('emailUrl').value = settings.emailUrl; $('emailKey').value = settings.emailKey; $('emailBox').style.display = settings.emailOn ? '' : 'none';
+  $('optAutoZoom').checked = settings.autoZoom; $('optEmail').checked = settings.emailOn; $('emailUrl').value = settings.emailUrl; $('emailKey').value = settings.emailKey; $('emailBox').style.display = settings.emailOn ? '' : 'none';
 }
 function saveSettings() { LS.set('amp.settings', settings); monitor.setConfig(settings); }
 NUM_FIELDS.forEach(k => $(k).addEventListener('change', () => { const v = parseFloat($(k).value); if (isFinite(v)) { settings[k] = v; saveSettings(); } }));
@@ -195,13 +202,14 @@ $('optSound').onchange = e => { settings.sound = e.target.checked; saveSettings(
 $('optVoice').onchange = e => { settings.voice = e.target.checked; saveSettings(); };
 $('optVibrate').onchange = e => { settings.vibrate = e.target.checked; saveSettings(); };
 $('optJumps').onchange = e => { settings.checkJumps = e.target.checked; saveSettings(); };
+$('optAutoZoom').onchange = e => { settings.autoZoom = e.target.checked; saveSettings(); roi = null; };
 $('optEmail').onchange = e => { settings.emailOn = e.target.checked; $('emailBox').style.display = e.target.checked ? '' : 'none'; saveSettings(); };
 $('emailUrl').onchange = e => { settings.emailUrl = e.target.value.trim(); saveSettings(); };
 $('emailKey').onchange = e => { settings.emailKey = e.target.value.trim(); saveSettings(); };
 applySettingsToForm();
 
 // ------------------------------------------------------------------ audio, voz, vibración
-let actx = null, mutedUntil = 0;
+let actx = null, mutedUntil = 0, speechTimer = null;
 function ensureAudio() {
   try {
     if (!actx) { const AC = window.AudioContext || window.webkitAudioContext; if (AC) actx = new AC(); }
@@ -252,7 +260,7 @@ function raise(events) {
   let wait = 0;
   if (settings.sound) wait = buzz(sev);
   if (settings.vibrate) vibrate(sev);
-  if (settings.voice) setTimeout(() => speak(events.slice(0, 2).map(e => e.speak).join(' ')), wait);
+  if (settings.voice) { clearTimeout(speechTimer); speechTimer = setTimeout(() => { if (Date.now() >= mutedUntil) speak(events.slice(0, 2).map(e => e.speak).join(' ')); }, wait); }
 }
 
 // ------------------------------------------------------------------ correo (vía servicio de formularios)
@@ -350,15 +358,17 @@ function stable(r) { // exige 2 fotogramas iguales seguidos antes de aceptar un 
   pending = { k, n: 1 }; return false;
 }
 
-function drawOverlay(res, w, h) {
+function drawOverlay(res, geo) {
   const dpr = window.devicePixelRatio || 1, cw = overlay.clientWidth, ch = overlay.clientHeight;
   if (overlay.width !== cw * dpr || overlay.height !== ch * dpr) { overlay.width = cw * dpr; overlay.height = ch * dpr; }
   const g = overlay.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, cw, ch);
-  if (!res || !res.lcd) return;
-  // el video se muestra con object-fit: contain
-  const s = Math.min(cw / w, ch / h), ox = (cw - w * s) / 2, oy = (ch - h * s) / 2;
-  g.lineWidth = 3; g.strokeStyle = res.ok ? '#34d399' : '#fbbf24'; g.beginPath();
-  res.lcd.quad.forEach((p, i) => { const x = ox + p[0] * s, y = oy + p[1] * s; i ? g.lineTo(x, y) : g.moveTo(x, y); });
+  if (!res || !res.lcd || !geo) return;
+  // el video se muestra con object-fit: contain; el recuadro se dibuja un poco por fuera para no tapar la pantalla
+  const s = Math.min(cw / geo.vw, ch / geo.vh), ox = (cw - geo.vw * s) / 2, oy = (ch - geo.vh * s) / 2;
+  const q = res.lcd.quad.map(p => [geo.sx + p[0] * geo.k, geo.sy + p[1] * geo.k]);
+  const cx = (q[0][0] + q[2][0]) / 2, cy = (q[0][1] + q[2][1]) / 2;
+  g.lineWidth = 2; g.strokeStyle = res.ok ? 'rgba(52,211,153,.9)' : 'rgba(251,191,36,.9)'; g.beginPath();
+  q.forEach((p, i) => { const x = ox + (cx + (p[0] - cx) * 1.1) * s, y = oy + (cy + (p[1] - cy) * 1.25) * s; i ? g.lineTo(x, y) : g.moveTo(x, y); });
   g.closePath(); g.stroke();
 }
 
@@ -383,15 +393,27 @@ $('diag').addEventListener('click', (ev) => {
   const ch = ans.trim().slice(0, 1) || ' ';
   MeterReader.teach(ch, lastRes.bits[line][col]); LS.set('amp.templates', MeterReader.getCustomTemplates());
 });
+$('btnFrame').onclick = () => {
+  if (!video.videoWidth) { alert('Inicia la cámara primero.'); return; }
+  const c = document.createElement('canvas'), k = Math.min(1, 2560 / Math.max(video.videoWidth, video.videoHeight));
+  c.width = Math.round(video.videoWidth * k); c.height = Math.round(video.videoHeight * k); c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
+  c.toBlob(async (b) => {
+    const f = new File([b], 'fotograma-diagnostico.jpg', { type: 'image/jpeg' });
+    try { if (navigator.canShare && navigator.canShare({ files: [f] })) { await navigator.share({ files: [f] }); return; } } catch (e) { /* cancelado */ }
+    const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = f.name; document.body.appendChild(a); a.click(); a.remove();
+  }, 'image/jpeg', 0.93);
+};
 $('btnForget').onclick = () => { MeterReader.setCustomTemplates([]); LS.set('amp.templates', []); };
 
 const REASONS = { 'no-lcd': 'No veo la pantalla azul', 'lcd-pequena': 'Acércate: la pantalla se ve muy pequeña', 'sin-contraste': 'Pantalla sin contraste (¿apagada?)', 'ilegible': 'No logro leer los números' };
 
-function handleFrame(res, w, h) {
-  lastRes = res; drawOverlay(res, w, h);
+function handleFrame(res, geo) {
+  lastRes = res; drawOverlay(res, geo);
   const now = Date.now();
-  if (!res.ok) { setStatus(REASONS[res.reason] || 'Sin lectura', 'warn'); }
-  else {
+  if (!res.ok) {
+    const px = res.lcd ? ' (' + Math.round(res.lcd.width * geo.k) + ' px)' : '';
+    setStatus((REASONS[res.reason] || 'Sin lectura') + (res.reason === 'ilegible' || res.reason === 'lcd-pequena' ? px : ''), 'warn');
+  } else {
     const r = res.reading;
     if (stable(r)) {
       lastOkAt = now; lastReading = r; setStatus('Leyendo', 'ok');
@@ -403,21 +425,67 @@ function handleFrame(res, w, h) {
   if (now - lastDiag > 700) { lastDiag = now; drawDiag(res); drawChart(); }
 }
 
+// Zoom automático: se localiza la pantalla en una copia reducida y luego se lee un recorte a RESOLUCIÓN NATIVA de la cámara
+let roi = null, lastDetect = 0, failStreak = 0;
+const det = document.createElement('canvas'), dctx = det.getContext('2d', { willReadFrequently: true });
+function detectRoi(vw, vh) {
+  const k = Math.min(1, 960 / Math.max(vw, vh)), w = Math.round(vw * k), h = Math.round(vh * k);
+  det.width = w; det.height = h; dctx.drawImage(video, 0, 0, w, h);
+  const lcd = MeterReader.findLcd(dctx.getImageData(0, 0, w, h));
+  if (!lcd) return null;
+  let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+  lcd.quad.forEach(p => { x0 = Math.min(x0, p[0]); y0 = Math.min(y0, p[1]); x1 = Math.max(x1, p[0]); y1 = Math.max(y1, p[1]); });
+  const m = 0.3 * Math.max(x1 - x0, y1 - y0);
+  x0 = Math.max(0, (x0 - m) / k); y0 = Math.max(0, (y0 - m) / k); x1 = Math.min(vw, (x1 + m) / k); y1 = Math.min(vh, (y1 + m) / k);
+  return { sx: Math.floor(x0), sy: Math.floor(y0), sw: Math.max(160, Math.ceil(x1 - x0)), sh: Math.max(160, Math.ceil(y1 - y0)) };
+}
+
 function loop() {
   if (!running) return;
   const t0 = performance.now();
   try {
     if (video.readyState >= 2 && video.videoWidth) {
-      const vw = video.videoWidth, vh = video.videoHeight, sc = Math.min(1, 1280 / Math.max(vw, vh));
-      const w = Math.round(vw * sc), h = Math.round(vh * sc);
+      const vw = video.videoWidth, vh = video.videoHeight, now = Date.now();
+      if (settings.autoZoom && (!roi || now - lastDetect > 2500 || failStreak >= 3)) { roi = detectRoi(vw, vh); lastDetect = now; failStreak = 0; }
+      let src = settings.autoZoom && roi ? roi : { sx: 0, sy: 0, sw: vw, sh: vh };
+      src = { sx: Math.min(src.sx, vw - 1), sy: Math.min(src.sy, vh - 1), sw: Math.min(src.sw, vw - src.sx), sh: Math.min(src.sh, vh - src.sy) };
+      const k = Math.min(1, 1500 / Math.max(src.sw, src.sh)), w = Math.max(1, Math.round(src.sw * k)), h = Math.max(1, Math.round(src.sh * k));
       if (proc.width !== w || proc.height !== h) { proc.width = w; proc.height = h; }
-      pctx.drawImage(video, 0, 0, w, h);
-      handleFrame(MeterReader.readFrame(pctx.getImageData(0, 0, w, h), rstate), w, h);
+      pctx.drawImage(video, src.sx, src.sy, src.sw, src.sh, 0, 0, w, h);
+      const res = MeterReader.readFrame(pctx.getImageData(0, 0, w, h), rstate);
+      failStreak = res.ok ? 0 : failStreak + 1;
+      handleFrame(res, { vw, vh, sx: src.sx, sy: src.sy, k: 1 / k });
     }
     raise(monitor.tick(Date.now()));
   } catch (e) { console.error(e); }
   setTimeout(loop, Math.max(40, 160 - (performance.now() - t0)));
 }
+
+// ------------------------------------------------------------------ zoom de la cámara (deslizador y pellizco)
+let zoomCaps = null;
+function zoomLabel() { $('zoomVal').textContent = parseFloat($('zoom').value).toFixed(1) + '×'; }
+function setupZoom(tr) {
+  let caps = {}; try { caps = tr.getCapabilities ? tr.getCapabilities() : {}; } catch (e) {}
+  const z = caps.zoom;
+  if (!z || !(z.max > z.min)) { zoomCaps = null; $('zoomRow').style.display = 'none'; return; }
+  zoomCaps = z; const sl = $('zoom'); sl.min = z.min; sl.max = z.max; sl.step = z.step || 0.1;
+  let cur = z.min; try { cur = (tr.getSettings().zoom) || z.min; } catch (e) {}
+  sl.value = cur; zoomLabel(); $('zoomRow').style.display = 'flex';
+}
+async function applyZoom(v) {
+  if (!stream || !zoomCaps) return;
+  v = Math.min(zoomCaps.max, Math.max(zoomCaps.min, v));
+  try { await stream.getVideoTracks()[0].applyConstraints({ advanced: [{ zoom: v }] }); $('zoom').value = v; zoomLabel(); roi = null; } catch (e) { /* sin zoom */ }
+}
+$('zoom').addEventListener('input', (e) => applyZoom(parseFloat(e.target.value)));
+(() => { // pellizco con dos dedos sobre el video
+  const box = document.querySelector('.cam'), ptr = new Map(); let d0 = 0, z0 = 1;
+  const dist = () => { const p = [...ptr.values()]; return Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y); };
+  box.addEventListener('pointerdown', (e) => { ptr.set(e.pointerId, { x: e.clientX, y: e.clientY }); if (ptr.size === 2) { d0 = dist(); z0 = parseFloat($('zoom').value) || 1; } });
+  box.addEventListener('pointermove', (e) => { if (!ptr.has(e.pointerId)) return; ptr.set(e.pointerId, { x: e.clientX, y: e.clientY }); if (ptr.size === 2 && d0 > 10) applyZoom(z0 * dist() / d0); });
+  const up = (e) => { ptr.delete(e.pointerId); };
+  box.addEventListener('pointerup', up); box.addEventListener('pointercancel', up); box.addEventListener('pointerleave', up);
+})();
 
 // ------------------------------------------------------------------ cámara
 async function requestWakeLock() { try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {} }
@@ -434,6 +502,7 @@ async function start() {
     setStatus('Sin permiso', 'bad'); $('camHint').textContent = 'No se pudo abrir la cámara (' + (e.name || 'error') + '). Permite el acceso a la cámara en los ajustes del navegador y reintenta.'; return;
   }
   video.srcObject = stream; try { await video.play(); } catch (e) {}
+  setupZoom(stream.getVideoTracks()[0]); roi = null; failStreak = 0;
   try { const tr = stream.getVideoTracks()[0], caps = tr.getCapabilities ? tr.getCapabilities() : {}; if (caps.focusMode && caps.focusMode.includes('continuous')) await tr.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) {}
   $('camHint').style.display = 'none'; $('btnStart').disabled = true; $('btnStop').disabled = false;
   monitor.reset(); lastAccepted = null; pending = null; rows.length = 0; rstate = { rot: 0 };
@@ -442,12 +511,12 @@ async function start() {
 function stop() {
   running = false; if (stream) stream.getTracks().forEach(t => t.stop()); stream = null; video.srcObject = null;
   try { if (wakeLock) wakeLock.release(); } catch (e) {} wakeLock = null;
-  $('camHint').style.display = ''; $('btnStart').disabled = false; $('btnStop').disabled = true; setStatus('Detenido'); drawOverlay(null, 1, 1);
+  $('camHint').style.display = ''; $('btnStart').disabled = false; $('btnStop').disabled = true; setStatus('Detenido'); drawOverlay(null, null); $('zoomRow').style.display = 'none'; zoomCaps = null;
 }
 $('btnStart').onclick = start; $('btnStop').onclick = stop;
 
 // ------------------------------------------------------------------ botones
-$('btnMute').onclick = () => { mutedUntil = Date.now() + 30000; if ('speechSynthesis' in window) speechSynthesis.cancel(); const b = $('btnMute'); b.textContent = '🔇 Silenciado 30 s'; setTimeout(() => { b.textContent = '🔇 Silenciar 30 s'; }, 30000); };
+$('btnMute').onclick = () => { mutedUntil = Date.now() + 30000; clearTimeout(speechTimer); if ('speechSynthesis' in window) speechSynthesis.cancel(); const b = $('btnMute'); b.textContent = '🔇 Silenciado 30 s'; setTimeout(() => { b.textContent = '🔇 Silenciar 30 s'; }, 30000); };
 $('btnTest').onclick = () => { ensureAudio(); unlockSpeech(); const saved = mutedUntil; mutedUntil = 0; raise([{ t: Date.now(), type: 'prueba', severity: 'critical', text: 'Prueba de alarma: caída de voltaje', speak: 'Alerta. Caída de voltaje. Esto es una prueba.' }]); mutedUntil = saved; };
 $('btnRef').onclick = () => { const v = parseFloat($('vV').textContent); if (!isFinite(v)) { alert('Aún no hay lectura de voltaje.'); return; } Object.assign(settings, AmpMonitor.suggestLimits(v)); saveSettings(); applySettingsToForm(); };
 $('btnResetPeaks').onclick = () => { monitor.resetExtras(); };
@@ -475,6 +544,7 @@ $('photo').onchange = (ev) => {
   im.src = URL.createObjectURL(f); ev.target.value = '';
 };
 
+window.__amp = { proc, getRoi: () => roi, getLast: () => lastRes }; // gancho para pruebas y diagnóstico
 window.addEventListener('resize', drawChart);
 if ('speechSynthesis' in window) speechSynthesis.getVoices();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});

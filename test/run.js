@@ -39,6 +39,8 @@ function transform(img, o) {
     for (let c = 0; c < 3; c++) {
       const g = (xx, yy) => img.data[(yy * img.width + xx) * 4 + c];
       let v = (g(x0, y0) * (1 - ax) + g(x0 + 1, y0) * ax) * (1 - ay) + (g(x0, y0 + 1) * (1 - ax) + g(x0 + 1, y0 + 1) * ax) * ay;
+      if (o.gGrad && c === 1) v += o.gGrad * (x / W);          // degradado verdoso (ángulo de visión / reflejo)
+      if (o.gGrad && c === 2) v -= 0.12 * o.gGrad * (x / W);
       v = (v - 128) * (o.contrast || 1) + 128 + (o.bright || 0);
       if (o.noise) v += (rnd() - 0.5) * 2 * o.noise;
       out[o4 + c] = v;
@@ -74,6 +76,9 @@ const VARIANTS = [
   { name: 'oscuro', o: { bright: -50, contrast: 0.8 } }, { name: 'brillante', o: { bright: 40, contrast: 1.15 } },
   { name: 'ruido ±25', o: { noise: 25 } }, { name: 'desenfoque 1px', o: { blur: 1 } },
   { name: 'escala 0.6 + ruido + giro', o: { scale: 0.6, noise: 20, deg: -9 } },
+  { name: 'degradado de color en el azul', o: { gGrad: 70 } },
+  { name: 'degradado + escala 0.6', o: { gGrad: 60, scale: 0.6 } },
+  { name: 'escala 0.55 (pantalla ≈330 px) + desenfoque', o: { scale: 0.55, blur: 1 } },
   { name: 'escala 0.4 (pantalla ≈240 px)', o: { scale: 0.4 } },
   { name: 'escala 0.5 + desenfoque + oscuro + giro', o: { scale: 0.5, blur: 1, bright: -30, contrast: 0.85, deg: 20 } },
 ];

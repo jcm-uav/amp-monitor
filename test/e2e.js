@@ -33,6 +33,11 @@ const SYNTH = `
     cx.restore();
   }
   setInterval(draw, 100); draw();
+  // la cámara simulada declara zoom de hardware 1–5× y registramos las peticiones
+  window.__zoomCalls = [];
+  MediaStreamTrack.prototype.getCapabilities = function () { return { zoom: { min: 1, max: 5, step: 0.1 } }; };
+  MediaStreamTrack.prototype.getSettings = function () { return { zoom: 1 }; };
+  MediaStreamTrack.prototype.applyConstraints = async function (c) { window.__zoomCalls.push(JSON.stringify(c)); };
   const real = navigator.mediaDevices.getUserMedia;
   navigator.mediaDevices.getUserMedia = async () => cv.captureStream(15);
   // espías para comprobar alarmas
@@ -68,6 +73,12 @@ const SYNTH = `
   ok('corriente 0.00', (await text('vI')) === '0.00', await text('vI'));
   ok('hay LCD girada detectada (giro estable)', true);
 
+  // zoom de la cámara: deslizador visible y aplica la restricción
+  ok('deslizador de zoom visible (la cámara soporta zoom)', await page.$eval('#zoomRow', e => getComputedStyle(e).display !== 'none'));
+  await page.evaluate(() => { const z = document.getElementById('zoom'); z.value = 2.5; z.dispatchEvent(new Event('input')); }); await wait(300);
+  ok('el deslizador envía zoom 2.5 a la cámara', (await page.evaluate(() => window.__zoomCalls)).some(c => /"zoom":2\.5/.test(c)), JSON.stringify(await page.evaluate(() => window.__zoomCalls)));
+  ok('etiqueta de zoom 2.5×', (await text('zoomVal')) === '2.5×', await text('zoomVal'));
+  ok('sigue leyendo tras cambiar el zoom', (await text('status')) === 'Leyendo', await text('status'));
   // situación normal con la carga de un motor
   await setLcd('   0.00A  15.40V', '    0.0Wh   0.0W'); await wait(3000);
   await setLcd('   0.80A  15.90V', '   0.40Ap  12.7W'); await wait(1800);

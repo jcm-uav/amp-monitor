@@ -1,5 +1,5 @@
 // Service worker: guarda la app para que funcione sin red en el banco de pruebas.
-const CACHE = 'amp-monitor-v1';
+const CACHE = 'amp-monitor-v2';
 const ASSETS = ['./', 'index.html', 'reader.js', 'monitor.js', 'manifest.json', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-180.png'];
 
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting())); });

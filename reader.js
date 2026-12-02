@@ -22,91 +22,136 @@
     return b > 110 && r < 0.3 * b && g < 0.37 * b;
   }
 
+  const LCD_ASPECT = 4.65; // ancho/alto del área azul de la LCD (medido en fotos reales)
+
+  /**
+   * Localiza la LCD. Prueba varios umbrales de "azul puro" (B−G relativo al azul más puro de la imagen),
+   * recorta por proyecciones para descartar el bisel azul claro y elige el rectángulo con proporción de LCD.
+   */
   function findLcd(img, opts) {
     opts = opts || {};
     const target = opts.targetWidth || 480;
     const step = Math.max(1, Math.round(img.width / target));
     const w = Math.floor(img.width / step), h = Math.floor(img.height / step);
-    const mask = new Uint8Array(w * h);
     const d = img.data;
-    // "azul puro" = B - G. La LCD es mucho más pura que el bisel azul claro; el umbral se adapta a la exposición.
     const sv = new Int16Array(w * h), hist = new Uint32Array(256);
     let cnt = 0;
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
         const i = ((y * step) * img.width + x * step) * 4;
         const r = d[i], g = d[i + 1], b = d[i + 2];
-        if (b > g + 30 && b > r + 40 && r < 0.4 * b) { const v = b - g; sv[y * w + x] = v; hist[v]++; cnt++; }
+        if (b > 70 && b > g + 25 && b > r + 40 && r < 0.45 * b) { const v = b - g; sv[y * w + x] = v; hist[v]++; cnt++; }
       }
     }
     if (cnt < 100) return null;
     let acc = 0, p99 = 255; for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc >= cnt * 0.01) { p99 = v; break; } }
-    const thrS = Math.max(60, 0.66 * p99);
-    for (let k = 0; k < w * h; k++) if (sv[k] >= thrS) mask[k] = 1;
-    // dilatación (5x5 separable) solo para conectar los huecos claros entre celdas
-    const dil = new Uint8Array(w * h), tmp = new Uint8Array(w * h), R_ = 2;
+
+    let best = null;
+    for (const frac of [0.5, 0.62, 0.74, 0.86]) {
+      const thr = Math.max(45, frac * p99);
+      const cand = lcdFromMask(sv, w, h, thr, step);
+      if (!cand) continue;
+      const ar = cand.width / cand.height;
+      if (ar < 3.3 || ar > 6.8) continue;
+      const sc = Math.abs(Math.log(ar / LCD_ASPECT)); // manda la proporción; si empatan (±0.04) gana el de mayor área
+      if (!best || sc < best.sc - 0.04 || (Math.abs(sc - best.sc) <= 0.04 && cand.area > best.area)) { best = cand; best.sc = sc; }
+    }
+    return best;
+  }
+
+  function lcdFromMask(sv, w, h, thr, step) {
+    const mask = new Uint8Array(w * h);
+    for (let k = 0; k < w * h; k++) if (sv[k] >= thr) mask[k] = 1;
+    // cierre morfológico (dilatar y erosionar, radio 3): rellena los huecos que deja el texto sin agrandar el recuadro
+    const R_ = 3, tmp = new Uint8Array(w * h), dil = new Uint8Array(w * h), cl = new Uint8Array(w * h);
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
       let v = 0; for (let d = -R_; d <= R_ && !v; d++) { const xx = x + d; if (xx >= 0 && xx < w && mask[y * w + xx]) v = 1; } tmp[y * w + x] = v;
     }
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
       let v = 0; for (let d = -R_; d <= R_ && !v; d++) { const yy = y + d; if (yy >= 0 && yy < h && tmp[yy * w + x]) v = 1; } dil[y * w + x] = v;
     }
-    // componente conexa más grande (4-vecinos) sobre la máscara dilatada; estadísticas sobre la original
-    const label = new Int32Array(w * h);
-    const stack = new Int32Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let v = 1; for (let d = -R_; d <= R_ && v; d++) { const xx = x + d; if (xx < 0 || xx >= w || !dil[y * w + xx]) v = 0; } tmp[y * w + x] = v;
+    }
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let v = 1; for (let d = -R_; d <= R_ && v; d++) { const yy = y + d; if (yy < 0 || yy >= h || !tmp[yy * w + x]) v = 0; } cl[y * w + x] = v;
+    }
+    const label = new Int32Array(w * h), stack = new Int32Array(w * h);
     let best = null, nl = 0;
-    for (let s = 0; s < w * h; s++) {
-      if (!dil[s] || label[s]) continue;
-      nl++;
-      let sp = 0, count = 0;
-      stack[sp++] = s; label[s] = nl;
-      let sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
+    for (let s0 = 0; s0 < w * h; s0++) {
+      if (!cl[s0] || label[s0]) continue;
+      nl++; let sp = 0; stack[sp++] = s0; label[s0] = nl;
       const members = [];
       while (sp) {
-        const p = stack[--sp];
-        const x = p % w, y = (p / w) | 0;
-        if (mask[p]) { count++; sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y; members.push(p); }
-        if (x > 0 && dil[p - 1] && !label[p - 1]) { label[p - 1] = nl; stack[sp++] = p - 1; }
-        if (x < w - 1 && dil[p + 1] && !label[p + 1]) { label[p + 1] = nl; stack[sp++] = p + 1; }
-        if (y > 0 && dil[p - w] && !label[p - w]) { label[p - w] = nl; stack[sp++] = p - w; }
-        if (y < h - 1 && dil[p + w] && !label[p + w]) { label[p + w] = nl; stack[sp++] = p + w; }
+        const p = stack[--sp], x = p % w, y = (p / w) | 0;
+        members.push(p);
+        if (x > 0 && cl[p - 1] && !label[p - 1]) { label[p - 1] = nl; stack[sp++] = p - 1; }
+        if (x < w - 1 && cl[p + 1] && !label[p + 1]) { label[p + 1] = nl; stack[sp++] = p + 1; }
+        if (y > 0 && cl[p - w] && !label[p - w]) { label[p - w] = nl; stack[sp++] = p - w; }
+        if (y < h - 1 && cl[p + w] && !label[p + w]) { label[p + w] = nl; stack[sp++] = p + w; }
       }
-      if (!best || count > best.count) best = { count, sx, sy, sxx, syy, sxy, members };
+      if (!best || members.length > best.length) best = members;
     }
-    if (!best || best.count < 120) return null;
+    if (!best || best.length < 120) return null;
 
-    const n = best.count;
-    const mx = best.sx / n, my = best.sy / n;
-    const cxx = best.sxx / n - mx * mx, cyy = best.syy / n - my * my, cxy = best.sxy / n - mx * my;
-    const theta = 0.5 * Math.atan2(2 * cxy, cxx - cyy); // eje mayor
-    const ux = Math.cos(theta), uy = Math.sin(theta);
-    const vx = -uy, vy = ux; // rotación pura (sin espejo)
-    let umin = 1e9, umax = -1e9, vmin = 1e9, vmax = -1e9;
-    // para ser inmune a ruido usamos percentiles 0.3 / 99.7 con histograma
-    const us = new Float32Array(n), vs = new Float32Array(n);
-    for (let k = 0; k < n; k++) {
-      const p = best.members[k];
-      const dx = (p % w) - mx, dy = ((p / w) | 0) - my;
-      us[k] = dx * ux + dy * uy; vs[k] = dx * vx + dy * vy;
+    // orientación + recorte por proyecciones (2 iteraciones): quita bisel claro y apéndices finos
+    let mem = best, fit = null;
+    for (let it = 0; it < 3; it++) {
+      const n = mem.length; if (n < 100) return null;
+      let sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
+      for (let k = 0; k < n; k++) { const x = mem[k] % w, y = (mem[k] / w) | 0; sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y; }
+      const mx = sx / n, my = sy / n, cxx = sxx / n - mx * mx, cyy = syy / n - my * my, cxy = sxy / n - mx * my;
+      const th = 0.5 * Math.atan2(2 * cxy, cxx - cyy), ux = Math.cos(th), uy = Math.sin(th), vx = -uy, vy = ux;
+      const us = new Float32Array(n), vs = new Float32Array(n);
+      let u0 = 1e9, u1 = -1e9, v0 = 1e9, v1 = -1e9;
+      for (let k = 0; k < n; k++) {
+        const dx = (mem[k] % w) - mx, dy = ((mem[k] / w) | 0) - my;
+        const u = dx * ux + dy * uy, v = dx * vx + dy * vy; us[k] = u; vs[k] = v;
+        if (u < u0) u0 = u; if (u > u1) u1 = u; if (v < v0) v0 = v; if (v > v1) v1 = v;
+      }
+      fit = { mx, my, ux, uy, vx, vy, n };
+      if (it === 2) {
+        const lo = (arr, q) => percentile(arr, q);
+        const umin = lo(us, 0.002), umax = lo(us, 0.998), vmin = lo(vs, 0.002), vmax = lo(vs, 0.998);
+        const Lw = (umax - umin + 1) * step, Lh = (vmax - vmin + 1) * step;
+        if (Lw < Lh) return null;
+        const ox = (mx + umin * ux + vmin * vx + 0.5) * step, oy = (my + umin * uy + vmin * vy + 0.5) * step;
+        return {
+          origin: [ox, oy], u: [ux, uy], v: [vx, vy], width: Lw, height: Lh, area: n * step * step,
+          quad: [[ox, oy], [ox + ux * Lw, oy + uy * Lw], [ox + ux * Lw + vx * Lh, oy + uy * Lw + vy * Lh], [ox + vx * Lh, oy + vy * Lh]],
+        };
+      }
+      // histogramas de columnas (u) y filas (v) → tramo contiguo con densidad ≥ 50 % del percentil 90
+      const span = (arr, lo0, hi0, other, olo, ohi) => {
+        const nb = Math.max(1, Math.ceil(hi0 - lo0 + 1)), c = new Float32Array(nb);
+        for (let k = 0; k < n; k++) if (other[k] >= olo && other[k] <= ohi) c[Math.min(nb - 1, Math.floor(arr[k] - lo0))]++;
+        const sm = new Float32Array(nb); for (let i = 0; i < nb; i++) { let s2 = 0, m2 = 0; for (let dd = -1; dd <= 1; dd++) if (i + dd >= 0 && i + dd < nb) { s2 += c[i + dd]; m2++; } sm[i] = s2 / m2; }
+        const nz = Array.from(sm).filter(v => v > 0).sort((p, q) => p - q);
+        if (!nz.length) return [lo0, hi0];
+        const thrC = 0.4 * nz[Math.floor(nz.length * 0.9)];
+        let pk = 0; for (let i = 1; i < nb; i++) if (sm[i] > sm[pk]) pk = i;
+        let a2 = pk, b2 = pk; while (a2 > 0 && sm[a2 - 1] >= thrC) a2--; while (b2 < nb - 1 && sm[b2 + 1] >= thrC) b2++;
+        return [lo0 + a2, lo0 + b2 + 1];
+      };
+      const [ua, ub] = span(us, u0, u1, vs, v0, v1);
+      const [va, vb] = span(vs, v0, v1, us, ua, ub);
+      const [ua2, ub2] = span(us, u0, u1, vs, va, vb);
+      const keep = [];
+      for (let k = 0; k < n; k++) if (us[k] >= ua2 && us[k] <= ub2 && vs[k] >= va && vs[k] <= vb) keep.push(mem[k]);
+      mem = keep;
     }
-    const pct = (arr, q) => { const c = Float32Array.from(arr).sort(); return c[Math.min(n - 1, Math.max(0, Math.floor(q * (n - 1))))]; };
-    umin = pct(us, 0.003); umax = pct(us, 0.997); vmin = pct(vs, 0.003); vmax = pct(vs, 0.997);
-    const Lw = (umax - umin + 1) * step, Lh = (vmax - vmin + 1) * step;
-    if (Lw < Lh) return null;
-    // origen (esquina "superior-izquierda" en el marco u,v) en píxeles de la imagen original
-    const ox = (mx + umin * ux + vmin * vx + 0.5) * step, oy = (my + umin * uy + vmin * vy + 0.5) * step;
-    return {
-      origin: [ox, oy], u: [ux, uy], v: [vx, vy], width: Lw, height: Lh, area: n * step * step,
-      quad: [
-        [ox, oy],
-        [ox + ux * Lw, oy + uy * Lw],
-        [ox + ux * Lw + vx * Lh, oy + uy * Lw + vy * Lh],
-        [ox + vx * Lh, oy + vy * Lh],
-      ],
-    };
+    return null;
   }
 
   // ---------------------------------------------------------------- enderezar
+  /** Amplía el rectángulo detectado (relleno lateral padX y alto como mínimo el nominal ×hFactor), centrado. */
+  function padLcd(lcd, padX, hFactor) {
+    const Lw = lcd.width * (1 + 2 * padX), Lh = Math.max(lcd.height, lcd.width / LCD_ASPECT) * hFactor;
+    const cu = lcd.width / 2, cv = lcd.height / 2, ou = cu - Lw / 2, ov = cv - Lh / 2;
+    const [ox, oy] = lcd.origin, [ux, uy] = lcd.u, [vx, vy] = lcd.v;
+    return Object.assign({}, lcd, { origin: [ox + ux * ou + vx * ov, oy + uy * ou + vy * ov], width: Lw, height: Lh });
+  }
+
   /** Devuelve {w,h,px:Float32Array} con intensidad "encendido" = R+G (0..510), tras girar `rot180`. */
   function rectify(img, lcd, outW, rot180) {
     const outH = Math.max(8, Math.round(outW * lcd.height / lcd.width));
@@ -139,7 +184,8 @@
   function percentile(arr, q) { const c = Array.prototype.slice.call(arr).sort((a, b) => a - b); return c[Math.min(c.length - 1, Math.floor(q * c.length))]; }
 
   /** Ajusta (g0, pitch) de las columnas con un "peine": los huecos entre celdas son franjas claras verticales. */
-  function fitGrid(r) {
+  function fitGrid(r, padX) {
+    padX = padX || 0;
     const W = r.w, H = r.h;
     const ya = Math.round(H * 0.15), yb = Math.round(H * 0.85);
     const prof = new Float32Array(W), col = new Float32Array(yb - ya);
@@ -148,40 +194,48 @@
       prof[x] = percentile(col, 0.2);
     }
     let best = null;
-    const sym = (W - 16 * 0.0547 * W) / 2;
-    for (let pitch = W * 0.050; pitch <= W * 0.060; pitch += W * 0.0004) {
-      const lo = Math.max(2, (W - (16 * pitch)) / 2 - W * 0.04), hi = (W - 16 * pitch) / 2 + W * 0.04;
+    const pc = 0.0552 * W / (1 + 2 * padX), g0c = (0.0684 + padX) * W / (1 + 2 * padX);
+    for (let pitch = pc * 0.86; pitch <= pc * 1.2; pitch += pc * 0.006) {
+      const lo = Math.max(2, g0c - W * 0.1), hi = Math.min(W - 16 * pitch - 2, g0c + W * 0.05);
       for (let g0 = lo; g0 <= hi; g0 += 0.5) {
         let gs = 0, cs = 0, ng = 0, nc = 0;
-        for (let k = 0; k <= COLS; k++) {
+        for (let k = 1; k < COLS; k++) { // solo huecos interiores: los bordes externos se confunden con el bisel
           const gx = g0 + k * pitch;
           for (let d = -2; d <= 2; d++) { const xx = Math.round(gx + d); if (xx >= 0 && xx < W) { gs += prof[xx]; ng++; } }
-          if (k < COLS) { const cx = gx + pitch / 2; for (let d = -8; d <= 8; d += 2) { const xx = Math.round(cx + d); if (xx >= 0 && xx < W) { cs += prof[xx]; nc++; } } }
         }
+        for (let k = 0; k < COLS; k++) { const cx = g0 + k * pitch + pitch / 2; for (let d = -8; d <= 8; d += 2) { const xx = Math.round(cx + d); if (xx >= 0 && xx < W) { cs += prof[xx]; nc++; } } }
         if (ng < 40 || nc < 80) continue;
-        const sc = gs / ng - cs / nc - 0.02 * Math.abs(g0 - sym);
+        // la rejilla debe quedar centrada en la pantalla detectada (evita saltar una celda entera)
+        const sc = gs / ng - cs / nc - 1.5 * Math.abs(g0 + 8 * pitch - W / 2) / pitch - 0.005 * Math.abs(g0 - g0c);
         if (!best || sc > best.score) best = { score: sc, pitch, g0 };
       }
     }
     if (!best) return null;
-    // filas: banda oscura entre las dos líneas (mínimo del perfil medio en el tercio central)
+    // filas: el hueco entre las dos líneas es una banda más oscura que las filas de celdas (arriba y abajo)
+    const x0 = Math.round(best.g0), x1 = Math.round(best.g0 + COLS * best.pitch);
     const rowMean = new Float32Array(H);
-    for (let y = 0; y < H; y++) { let s = 0; for (let x = Math.round(best.g0); x < Math.round(best.g0 + COLS * best.pitch); x++) s += r.px[y * W + x]; rowMean[y] = s; }
-    const sm = new Float32Array(H);
-    const kw = Math.max(1, Math.round(best.pitch * 0.12));
-    for (let y = 0; y < H; y++) { let s = 0, n = 0; for (let d = -kw; d <= kw; d++) { const yy = y + d; if (yy >= 0 && yy < H) { s += rowMean[yy]; n++; } } sm[y] = s / n; }
-    let gy = Math.round(H * 0.5), gv = 1e18;
-    for (let y = Math.round(H * 0.35); y < Math.round(H * 0.65); y++) if (sm[y] < gv) { gv = sm[y]; gy = y; }
-    // el mínimo puede ser una meseta: centrar en la meseta
-    let a = gy, b = gy; const thr = gv + (percentile(sm, 0.5) - gv) * 0.15;
-    while (a > 0 && sm[a - 1] <= thr) a--; while (b < H - 1 && sm[b + 1] <= thr) b++;
-    best.gapY = (a + b) / 2;
+    for (let y = 0; y < H; y++) { let s = 0; for (let x = x0; x < x1; x++) s += r.px[y * W + x]; rowMean[y] = s / Math.max(1, x1 - x0); }
+    const cum = new Float64Array(H + 1); for (let y = 0; y < H; y++) cum[y + 1] = cum[y] + rowMean[y];
+    const mean = (ya0, yb0) => { const a0 = Math.max(0, Math.round(ya0)), b0 = Math.min(H, Math.round(yb0)); return b0 > a0 ? (cum[b0] - cum[a0]) / (b0 - a0) : 0; };
+    const dp0 = best.pitch / DOT_PER_CELL, gap0 = 1.25 * dp0, cellH0 = 8 * dp0;
+    let gy = H / 2, gv = -1e18;
+    for (let y = H * 0.3; y < H * 0.7; y += 0.5) {
+      const cells = (mean(y - gap0 / 2 - cellH0, y - gap0 / 2) + mean(y + gap0 / 2, y + gap0 / 2 + cellH0)) / 2;
+      const gapBand = mean(y - gap0 / 2, y + gap0 / 2);
+      const outside = (mean(y - gap0 / 2 - cellH0 - 1.5 * dp0, y - gap0 / 2 - cellH0) + mean(y + gap0 / 2 + cellH0, y + gap0 / 2 + cellH0 + 1.5 * dp0)) / 2;
+      const sc = cells - gapBand + 0.5 * (cells - outside);
+      if (sc > gv) { gv = sc; gy = y; }
+    }
+    best.gapY = gy;
     best.dot = best.pitch / DOT_PER_CELL;
     return best;
   }
 
-  /** Muestrea 5x8 puntos de cada una de las 2x16 celdas → bits[line][col] = array de 8 filas (5 bits). */
-  function sampleChars(r, g, thrOverride) {
+  /**
+   * Muestrea 5x8 puntos de cada una de las 2x16 celdas → bits[line][col] = array de 8 filas (5 bits).
+   * hint (opcional): offsets de la última lectura buena [[dx,dy,ds],[dx,dy,ds]] → evita la búsqueda gruesa.
+   */
+  function sampleChars(r, g, hint) {
     const W = r.w, H = r.h, dp = g.dot;
     const lineGap = 1.25 * dp, cellH = 8 * dp;
     const baseTops = [g.gapY - lineGap / 2 - cellH + dp, g.gapY + lineGap / 2 + dp];
@@ -193,7 +247,6 @@
           if (xx >= 0 && xx < W && yy >= 0 && yy < H) { s += r.px[yy * W + xx]; n++; }
       return n ? s / n : 0;
     };
-    // valores crudos de una línea con desplazamiento (dx, dy) en unidades de punto
     const sampleLine = (l, dx, dy, ds) => {
       const out = new Float32Array(COLS * 40), k = 1 + (ds || 0);
       let q = 0;
@@ -203,33 +256,42 @@
       }
       return out;
     };
-    // umbral inicial con la posición nominal
-    let all0 = [];
-    for (let l = 0; l < LINES; l++) all0 = all0.concat(Array.from(sampleLine(l, 0, 0)));
-    let thr = thrOverride != null ? thrOverride : otsu(all0);
-    const decisive = (arr) => { let s = 0; for (let k = 0; k < arr.length; k++) s += Math.abs(arr[k] - thr); return s / arr.length; };
+    // umbral global (Otsu) sobre la alineación nominal; thrCell lo repite por celda
+    const med = (a) => { const c = Array.prototype.slice.call(a).sort((x, y) => x - y); return c[c.length >> 1]; };
+    const nominal = [sampleLine(0, 0, 0, 0), sampleLine(1, 0, 0, 0)];
+    const thr = otsu(Array.from(nominal[0]).concat(Array.from(nominal[1])));
+    const thrCell = [new Array(COLS).fill(thr), new Array(COLS).fill(thr)];
+    const decisive = (arr, l) => { let s = 0; for (let k = 0; k < arr.length; k++) s += Math.abs(arr[k] - thrCell[l][(k / 40) | 0]); return s / arr.length; };
+    const bitsOf = (arr, l, c) => {
+      const t = thrCell[l][c], rows = [];
+      for (let j = 0; j < 8; j++) { let m = 0; for (let i = 0; i < 5; i++) m |= (arr[c * 40 + j * 5 + i] > t ? 1 : 0) << (4 - i); rows.push(m); }
+      return rows;
+    };
+    const fontCost = (arr, l) => { let tot = 0; for (let c = 0; c < COLS; c++) tot += matchChar(bitsOf(arr, l, c)).dist; return tot; };
+    const cost = (arr, l) => fontCost(arr, l) * 1000 - decisive(arr, l);
+
     const raw = [], offsets = [];
     for (let l = 0; l < LINES; l++) {
-      let dx = 0, dy = 0, ds = 0, best = decisive(sampleLine(l, dx, dy, ds));
-      for (let pass = 0; pass < 3; pass++) {
-        for (let t = -0.9; t <= 0.91; t += 0.15) { const sc = decisive(sampleLine(l, dx, t, ds)); if (sc > best + 1e-6) { best = sc; dy = t; } }
-        for (let t = -0.9; t <= 0.91; t += 0.15) { const sc = decisive(sampleLine(l, t, dy, ds)); if (sc > best + 1e-6) { best = sc; dx = t; } }
-        for (let t = -0.03; t <= 0.0301; t += 0.005) { const sc = decisive(sampleLine(l, dx, dy, t)); if (sc > best + 1e-6) { best = sc; ds = t; } }
+      let dx = 0, dy = 0, ds = 0, best = Infinity;
+      const h0 = hint && hint[l];
+      if (h0) { dx = h0[0]; dy = h0[1]; ds = h0[2]; best = cost(sampleLine(l, dx, dy, ds), l); }
+      // búsqueda gruesa (±2.5 puntos en vertical); solo si no hay pista buena
+      if (!h0 || best >= 4000) {
+        best = Infinity;
+        for (let ty = -2.5; ty <= 2.51; ty += 0.25) for (let tx = -1.2; tx <= 1.21; tx += 0.3) {
+          const c = cost(sampleLine(l, tx, ty, 0), l); if (c < best) { best = c; dx = tx; dy = ty; ds = 0; }
+        }
+      }
+      for (let pass = 0; pass < 2; pass++) {
+        for (let t = dy - 0.3; t <= dy + 0.31; t += 0.1) { const c = cost(sampleLine(l, dx, t, ds), l); if (c < best) { best = c; dy = t; } }
+        for (let t = dx - 0.3; t <= dx + 0.31; t += 0.1) { const c = cost(sampleLine(l, t, dy, ds), l); if (c < best) { best = c; dx = t; } }
+        for (let t = ds - 0.02; t <= ds + 0.0201; t += 0.005) { const c = cost(sampleLine(l, dx, dy, t), l); if (c < best) { best = c; ds = t; } }
       }
       raw.push(sampleLine(l, dx, dy, ds)); offsets.push([dx, dy, ds]);
     }
     const all = Array.from(raw[0]).concat(Array.from(raw[1]));
-    if (thrOverride == null) thr = otsu(all);
     const contrast = percentile(all, 0.97) - percentile(all, 0.05);
-    const bits = raw.map(line => {
-      const cells = [];
-      for (let c = 0; c < COLS; c++) {
-        const cell = [];
-        for (let j = 0; j < 8; j++) { let m = 0; for (let i = 0; i < 5; i++) m |= (line[c * 40 + j * 5 + i] > thr ? 1 : 0) << (4 - i); cell.push(m); }
-        cells.push(cell);
-      }
-      return cells;
-    });
+    const bits = raw.map((arr, l) => { const cells = []; for (let c = 0; c < COLS; c++) cells.push(bitsOf(arr, l, c)); return cells; });
     return { bits, thr, contrast, offsets };
   }
 
@@ -289,10 +351,11 @@
   for (const ch in FONT_ALT) for (const v of FONT_ALT[ch]) templates.push({ ch, rows: strToRows(v) });
   const popcnt5 = (x) => ((x >> 4) & 1) + ((x >> 3) & 1) + ((x >> 2) & 1) + ((x >> 1) & 1) + (x & 1);
   let custom = []; // plantillas enseñadas por el usuario
+  let allT = templates;
 
   function matchChar(rows) {
     let best = '?', bd = 99, second = 99;
-    const all = custom.concat(templates);
+    const all = allT;
     for (const t of all) {
       let d = 0;
       for (let j = 0; j < 8; j++) d += popcnt5(rows[j] ^ t.rows[j]);
@@ -300,9 +363,9 @@
     }
     return { ch: bd <= 7 ? best : '?', dist: bd, margin: second - bd };
   }
-  function setCustomTemplates(list) { custom = (list || []).filter(t => t && t.ch && t.rows && t.rows.length === 8); }
+  function setCustomTemplates(list) { custom = (list || []).filter(t => t && t.ch && t.rows && t.rows.length === 8); allT = custom.concat(templates); }
   function getCustomTemplates() { return custom; }
-  function teach(ch, rows) { custom.push({ ch, rows: rows.slice(0, 8) }); }
+  function teach(ch, rows) { custom.push({ ch, rows: rows.slice(0, 8) }); allT = custom.concat(templates); }
 
   function decodeLines(bits) {
     const lines = [], worst = [];
@@ -348,22 +411,23 @@
     if (lcd.width < 140) return { ok: false, reason: 'lcd-pequena', lcd };
     const first = state.rot === 1 ? 1 : 0;
     let lastFail = null;
+    const padX = 0.06, wide = padLcd(lcd, padX, 1.5);
     for (const rot of [first, 1 - first]) {
-      const r = rectify(img, lcd, 800, rot);
-      const g = fitGrid(r);
+      const r = rectify(img, wide, 800, rot);
+      const g = fitGrid(r, padX);
       if (!g) continue;
-      const s = sampleChars(r, g);
+      const s = sampleChars(r, g, state.rot === rot ? state.hint : null);
       if (s.contrast < 60) { lastFail = { reason: 'sin-contraste' }; continue; }
       const dec = decodeLines(s.bits);
       const parsed = parse(dec.lines);
       lastFail = { reason: 'ilegible', lines: dec.lines };
       if (parsed) {
-        state.rot = rot;
+        state.rot = rot; state.hint = s.offsets;
         return { ok: true, reading: parsed, lines: dec.lines, lcd, rot, rect: r, grid: g, bits: s.bits, contrast: s.contrast, thr: s.thr };
       }
     }
     return Object.assign({ ok: false, lcd }, lastFail || { reason: 'ilegible' });
   }
 
-  return { findLcd, rectify, isLcdBlue, fitGrid, sampleChars, otsu, dumpBits, matchChar, decodeLines, parse, readFrame, teach, setCustomTemplates, getCustomTemplates, tokens, FONT };
+  return { padLcd, findLcd, rectify, isLcdBlue, fitGrid, sampleChars, otsu, dumpBits, matchChar, decodeLines, parse, readFrame, teach, setCustomTemplates, getCustomTemplates, tokens, FONT };
 });
