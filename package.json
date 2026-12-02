@@ -1,0 +1,12 @@
+{
+  "name": "amp-monitor",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Monitor por cámara para el medidor de potencia 150A (LCD 16x2): lee A/V/W y alerta por zumbido, voz y vibración.",
+  "scripts": {
+    "test": "node test/run.js"
+  },
+  "devDependencies": {
+    "jpeg-js": "^0.4.4"
+  }
+}
