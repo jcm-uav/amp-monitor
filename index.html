@@ -55,7 +55,7 @@
   details > .body { background: var(--card); border: 1px solid var(--line); border-top: 0; border-radius: 0 0 14px 14px; padding: 12px; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   label.f { display: block; font-size: .8rem; color: var(--muted); }
-  label.f input[type=number] { width: 100%; margin-top: 4px; padding: 10px; border-radius: 8px; border: 1px solid var(--line); background: #0e1626; color: var(--text); font: inherit; }
+  label.f input[type=number], label.f input[type=text] { width: 100%; margin-top: 4px; padding: 10px; border-radius: 8px; border: 1px solid var(--line); background: #0e1626; color: var(--text); font: inherit; }
   label.chk { display: flex; align-items: center; gap: 10px; padding: 8px 0; }
   label.chk input { width: 22px; height: 22px; }
   .log { max-height: 220px; overflow: auto; font-size: .85rem; }
@@ -150,6 +150,24 @@
   </div>
 </details>
 
+<details id="remoteBox">
+  <summary>📡 Vista remota (ver desde la computadora) <span class="pill" id="remState" style="margin-left:6px">apagada</span></summary>
+  <div class="body">
+    <label class="chk"><input type="checkbox" id="optShare"> Compartir lecturas en vivo</label>
+    <div id="shareBox" style="display:none">
+      <label class="f">Enlace para abrir en la computadora<input type="text" id="shareLink" readonly></label>
+      <div class="row">
+        <button id="btnCopyLink">📋 Copiar enlace</button>
+        <button id="btnShareLink">📤 Enviar enlace</button>
+        <button id="btnNewCode">🔄 Generar enlace nuevo</button>
+      </div>
+      <label class="chk"><input type="checkbox" id="optShareVideo" checked> Permitir ver el video de la cámara</label>
+      <p class="note" id="remInfo">Esperando conexión…</p>
+      <p class="note">Quien tenga el enlace puede ver los números. Genera uno nuevo si lo compartiste por error. La pantalla del celular debe seguir encendida y la app abierta.</p>
+    </div>
+  </div>
+</details>
+
 <details>
   <summary>📋 Registro de eventos</summary>
   <div class="body">
@@ -174,6 +192,8 @@
 
 <script src="reader.js"></script>
 <script src="monitor.js"></script>
+<script src="vendor/peerjs.min.js"></script>
+<script src="remote.js"></script>
 <script>
 (() => {
 'use strict';
@@ -183,8 +203,9 @@ const LS = {
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* sin almacenamiento */ } },
 };
 
+let remote = null, lastSent = 0, lastStatusText = '';
 // ------------------------------------------------------------------ ajustes
-const OPT_DEFAULTS = { sound: true, voice: true, vibrate: true, emailOn: false, emailUrl: '', emailKey: '', autoZoom: true };
+const OPT_DEFAULTS = { sound: true, voice: true, vibrate: true, emailOn: false, emailUrl: '', emailKey: '', autoZoom: true, share: false, shareVideo: true, remoteCode: '' };
 const settings = Object.assign({}, OPT_DEFAULTS, AmpMonitor.DEFAULTS, LS.get('amp.settings', {}));
 const monitor = AmpMonitor.createMonitor(settings);
 MeterReader.setCustomTemplates(LS.get('amp.templates', []));
@@ -196,7 +217,7 @@ function applySettingsToForm() {
   $('optVibrate').checked = settings.vibrate; $('optJumps').checked = settings.checkJumps;
   $('optAutoZoom').checked = settings.autoZoom; $('optEmail').checked = settings.emailOn; $('emailUrl').value = settings.emailUrl; $('emailKey').value = settings.emailKey; $('emailBox').style.display = settings.emailOn ? '' : 'none';
 }
-function saveSettings() { LS.set('amp.settings', settings); monitor.setConfig(settings); }
+function saveSettings() { LS.set('amp.settings', settings); monitor.setConfig(settings); if (remote) remote.send({ type: 'limits', limits: NUM_FIELDS.reduce((o, k) => (o[k] = settings[k], o), {}) }); }
 NUM_FIELDS.forEach(k => $(k).addEventListener('change', () => { const v = parseFloat($(k).value); if (isFinite(v)) { settings[k] = v; saveSettings(); } }));
 $('optSound').onchange = e => { settings.sound = e.target.checked; saveSettings(); };
 $('optVoice').onchange = e => { settings.voice = e.target.checked; saveSettings(); };
@@ -253,7 +274,7 @@ function vibrate(sev) { try { if (navigator.vibrate) navigator.vibrate(sev === '
 function raise(events) {
   if (!events.length) return;
   const sev = events.some(e => e.severity === 'critical') ? 'critical' : 'warning';
-  events.forEach(addLog); queueEmail(events);
+  events.forEach(addLog); queueEmail(events); remoteEvents(events);
   const top = events.find(e => e.severity === sev) || events[0];
   showBanner(top, sev);
   if (Date.now() < mutedUntil) return;
@@ -309,7 +330,7 @@ function showBanner(e, sev) {
 $('banner').onclick = () => { $('banner').className = 'banner'; };
 $('btnClear').onclick = () => { eventLog.length = 0; logCount = 0; logEl.innerHTML = '<div class="note">Sin eventos todavía.</div>'; };
 
-function setStatus(text, cls) { const s = $('status'); s.textContent = text; s.className = 'pill ' + (cls || ''); }
+function setStatus(text, cls) { const s = $('status'); s.textContent = text; s.className = 'pill ' + (cls || ''); if (text !== lastStatusText) { lastStatusText = text; remoteStatus(text, cls); } }
 
 // ------------------------------------------------------------------ mostrar lecturas
 const EX_LABEL = { Ah: 'Capacidad (Ah)', Wh: 'Energía (Wh)', Ap: 'Pico de corriente (A)', Wp: 'Pico de potencia (W)', Vm: 'Voltaje mínimo (V)' };
@@ -418,7 +439,7 @@ function handleFrame(res, geo) {
     if (stable(r)) {
       lastOkAt = now; lastReading = r; setStatus('Leyendo', 'ok');
       const events = monitor.push({ t: now, volts: r.volts, amps: r.amps, watts: r.watts, extra: r.extra });
-      showReading(r); raise(events);
+      showReading(r); raise(events); remoteReading(r, events);
       if (rows.length < 30000) rows.push({ t: now, r, alerts: events.map(e => e.type).join('|') });
     }
   }
@@ -502,7 +523,7 @@ async function start() {
     setStatus('Sin permiso', 'bad'); $('camHint').textContent = 'No se pudo abrir la cámara (' + (e.name || 'error') + '). Permite el acceso a la cámara en los ajustes del navegador y reintenta.'; return;
   }
   video.srcObject = stream; try { await video.play(); } catch (e) {}
-  setupZoom(stream.getVideoTracks()[0]); roi = null; failStreak = 0;
+  setupZoom(stream.getVideoTracks()[0]); roi = null; failStreak = 0; if (remote) remote.refreshVideo();
   try { const tr = stream.getVideoTracks()[0], caps = tr.getCapabilities ? tr.getCapabilities() : {}; if (caps.focusMode && caps.focusMode.includes('continuous')) await tr.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) {}
   $('camHint').style.display = 'none'; $('btnStart').disabled = true; $('btnStop').disabled = false;
   monitor.reset(); lastAccepted = null; pending = null; rows.length = 0; rstate = { rot: 0 };
@@ -514,6 +535,41 @@ function stop() {
   $('camHint').style.display = ''; $('btnStart').disabled = false; $('btnStop').disabled = true; setStatus('Detenido'); drawOverlay(null, null); $('zoomRow').style.display = 'none'; zoomCaps = null;
 }
 $('btnStart').onclick = start; $('btnStop').onclick = stop;
+
+
+// ------------------------------------------------------------------ vista remota
+function viewerUrl() { return new URL('viewer.html#' + (settings.remoteCode || ''), location.href).href; }
+function remoteHello() {
+  return { limits: NUM_FIELDS.reduce((o, k) => (o[k] = settings[k], o), {}), reading: lastReading, hist: monitor.history().slice(-600), events: eventLog.slice(-30), video: !!(stream && settings.shareVideo), t: Date.now() };
+}
+function remoteStatus(text, cls) { if (remote) remote.send({ type: 'status', text, cls, t: Date.now() }); }
+function remoteReading(r, events) {
+  if (!remote) return; const now = Date.now();
+  if (now - lastSent < 200 && !events.length) return; lastSent = now;
+  remote.send({ type: 'reading', t: now, volts: r.volts, amps: r.amps, watts: r.watts, extra: r.extra || null, armed: monitor.isArmed(), stats: { vMin: monitor.stats.vMin, vMax: monitor.stats.vMax, iMax: monitor.stats.iMax, pMax: monitor.stats.pMax } });
+}
+function remoteEvents(events) { if (remote) remote.send({ type: 'events', events: events.map(e => ({ t: e.t, type: e.type, severity: e.severity, text: e.text, speak: e.speak })) }); }
+const REM_TXT = { conectando: 'conectando…', listo: 'listo', reconectando: 'reconectando…', 'sin-servidor': 'sin servidor (revisa internet)', 'codigo-en-uso': 'código en uso (¿otra pestaña?)', 'sin-peerjs': 'error: falta PeerJS' };
+function remoteChange(i) {
+  const txt = i.viewers ? i.viewers + ' conectado' + (i.viewers > 1 ? 's' : '') : (REM_TXT[i.state] || i.state);
+  const p = $('remState'); p.textContent = txt; p.className = 'pill ' + (i.viewers ? 'ok' : (i.state === 'listo' ? '' : 'warn'));
+  $('remInfo').textContent = i.viewers ? 'Computadora conectada: ' + i.viewers : (i.state === 'listo' ? 'Listo. Abre el enlace en la computadora.' : 'Estado: ' + (REM_TXT[i.state] || i.state));
+}
+function startRemote() {
+  if (remote) return;
+  if (!settings.remoteCode) { settings.remoteCode = AmpRemote.randomCode(10); saveSettings(); }
+  $('shareLink').value = viewerUrl();
+  remote = AmpRemote.host({ code: settings.remoteCode, getHello: remoteHello, getStream: () => (settings.shareVideo ? stream : null), onChange: remoteChange });
+}
+function stopRemote() { if (remote) { remote.stop(); remote = null; } const p = $('remState'); p.textContent = 'apagada'; p.className = 'pill'; }
+function applyShare() { $('optShare').checked = !!settings.share; $('optShareVideo').checked = settings.shareVideo !== false; $('shareBox').style.display = settings.share ? '' : 'none'; if (settings.share) startRemote(); else stopRemote(); }
+$('optShare').onchange = e => { settings.share = e.target.checked; saveSettings(); applyShare(); };
+$('optShareVideo').onchange = e => { settings.shareVideo = e.target.checked; saveSettings(); if (remote) remote.refreshVideo(); };
+$('btnCopyLink').onclick = async () => { try { await navigator.clipboard.writeText(viewerUrl()); $('btnCopyLink').textContent = '✅ Copiado'; } catch (e) { $('shareLink').select(); } setTimeout(() => { $('btnCopyLink').textContent = '📋 Copiar enlace'; }, 2000); };
+$('btnShareLink').onclick = async () => { try { if (navigator.share) await navigator.share({ title: 'Monitor de Banco', url: viewerUrl() }); else $('btnCopyLink').click(); } catch (e) {} };
+$('btnNewCode').onclick = () => { if (!confirm('Se desconectarán las computadoras actuales y el enlace anterior dejará de funcionar. ¿Continuar?')) return; stopRemote(); settings.remoteCode = AmpRemote.randomCode(10); saveSettings(); applyShare(); };
+$('shareLink').onclick = e => e.target.select();
+applyShare();
 
 // ------------------------------------------------------------------ botones
 $('btnMute').onclick = () => { mutedUntil = Date.now() + 30000; clearTimeout(speechTimer); if ('speechSynthesis' in window) speechSynthesis.cancel(); const b = $('btnMute'); b.textContent = '🔇 Silenciado 30 s'; setTimeout(() => { b.textContent = '🔇 Silenciar 30 s'; }, 30000); };

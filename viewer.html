@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Visor remoto · Monitor de Banco</title>
+<style>
+  :root { --bg:#0b1220; --card:#121b2e; --line:#22304d; --text:#e8eefc; --muted:#8fa0c4; --ok:#34d399; --warn:#fbbf24; --bad:#f87171; --accent:#60a5fa; --amp:#fb923c; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; background:var(--bg); color:var(--text); font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 14px 16px 40px; }
+  header { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
+  h1 { font-size:1.1rem; margin:0; }
+  .pill { font-size:.8rem; padding:4px 12px; border-radius:999px; background:#1b2740; color:var(--muted); }
+  .pill.ok { background:#0f3a2c; color:var(--ok); } .pill.bad { background:#4a1d1d; color:var(--bad); } .pill.warn { background:#4a3a10; color:var(--warn); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px; margin-bottom:14px; }
+  .tiles { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; }
+  .tile { background:#0e1626; border:1px solid var(--line); border-radius:12px; padding:14px 8px; text-align:center; }
+  .tile .lbl { font-size:.75rem; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; }
+  .tile .val { font-size:clamp(2rem,7vw,3.6rem); font-weight:700; font-variant-numeric:tabular-nums; line-height:1.1; }
+  .tile .unit { color:var(--muted); }
+  .tile.bad { background:#3b1414; border-color:var(--bad); } .tile.bad .val { color:var(--bad); }
+  .tile.warn { background:#3a2c0b; border-color:var(--warn); } .tile.warn .val { color:var(--warn); }
+  .extra { margin-top:10px; color:var(--muted); display:flex; gap:16px; flex-wrap:wrap; font-size:.9rem; }
+  .extra b { color:var(--text); font-variant-numeric:tabular-nums; }
+  .banner { display:none; padding:12px; border-radius:12px; border:1px solid var(--bad); background:#3b1414; margin-bottom:14px; font-weight:600; }
+  .banner.show { display:block; } .banner.warn { border-color:var(--warn); background:#3a2c0b; }
+  canvas#chart { width:100%; height:300px; display:block; }
+  .legend { display:flex; gap:16px; color:var(--muted); font-size:.8rem; margin-top:6px; }
+  .legend i { display:inline-block; width:10px; height:10px; border-radius:50%; margin-right:5px; }
+  .log { max-height:260px; overflow:auto; font-size:.9rem; }
+  .log div { padding:4px 0; border-bottom:1px solid var(--line); } .log .t { color:var(--muted); margin-right:8px; font-variant-numeric:tabular-nums; }
+  .log .critical { color:var(--bad); } .log .warning { color:var(--warn); } .log .info { color:var(--muted); }
+  button, label.chk { font:inherit; color:var(--text); }
+  button { background:#1a2640; border:1px solid var(--line); padding:10px 14px; border-radius:10px; font-weight:600; cursor:pointer; }
+  .row { display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  video { width:100%; max-height:70vh; background:#000; border-radius:10px; display:none; margin-top:10px; }
+  .note { color:var(--muted); font-size:.85rem; }
+  h2 { font-size:.95rem; margin:0 0 8px; }
+  @media (max-width:560px) { .tiles { gap:8px; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>📡 Monitor de Banco — visor remoto</h1>
+    <div class="row"><span class="pill" id="conn">conectando…</span><span class="pill" id="phone">celular: --</span></div>
+  </header>
+
+  <div class="banner" id="banner"><span id="bannerText"></span></div>
+
+  <div class="card">
+    <div class="tiles">
+      <div class="tile" id="tI"><div class="lbl">Corriente</div><div class="val" id="vI">--</div><div class="unit">A</div></div>
+      <div class="tile" id="tV"><div class="lbl">Voltaje</div><div class="val" id="vV">--</div><div class="unit">V</div></div>
+      <div class="tile" id="tW"><div class="lbl">Potencia</div><div class="val" id="vW">--</div><div class="unit">W</div></div>
+    </div>
+    <div class="extra">
+      <span id="exWrap"><span id="exLabel">Campo del medidor:</span> <b id="exVal">--</b></span>
+      <span>V mín <b id="sVmin">--</b></span><span>V máx <b id="sVmax">--</b></span>
+      <span>I máx <b id="sImax">--</b></span><span>P máx <b id="sPmax">--</b></span>
+      <span>Última lectura: <b id="age">--</b></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Gráfica (últimos 5 min)</h2>
+    <canvas id="chart"></canvas>
+    <div class="legend"><span><i style="background:var(--accent)"></i>Voltaje (V)</span><span><i style="background:var(--amp)"></i>Corriente (A)</span><span>- - límites de voltaje</span></div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <button id="btnVideo">🎥 Ver video de la cámara</button>
+      <label class="chk"><input type="checkbox" id="optSnd"> Sonido y voz en esta computadora</label>
+    </div>
+    <p class="note" id="videoNote"></p>
+    <video id="video" autoplay playsinline muted></video>
+  </div>
+
+  <div class="card">
+    <h2>Eventos</h2>
+    <div class="log" id="log"><div class="note">Sin eventos todavía.</div></div>
+  </div>
+</div>
+
+<script src="vendor/peerjs.min.js"></script>
+<script src="remote.js"></script>
+<script>
+(() => {
+'use strict';
+const $ = (id) => document.getElementById(id);
+const code = AmpRemote.cleanCode(location.hash.slice(1));
+if (!code) { $('conn').textContent = 'Falta el código en el enlace'; $('conn').className = 'pill bad'; return; }
+
+let limits = { vMin: 14, vMax: 17, iMax: 3, pMax: 50 };
+const WINDOW = 5 * 60 * 1000;
+let hist = [], lastT = 0, videoOn = false, sndOn = false, actx = null, logCount = 0;
+const hhmmss = (t) => new Date(t).toLocaleTimeString('es', { hour12: false });
+const EX_LABEL = { Ah: 'Capacidad (Ah)', Wh: 'Energía (Wh)', Ap: 'Pico de corriente (A)', Wp: 'Pico de potencia (W)', Vm: 'Voltaje mínimo (V)' };
+const f = (x, d) => (isFinite(x) ? x.toFixed(d) : '--');
+
+function tile(id, valId, text, cls) { $(valId).textContent = text; $(id).className = 'tile ' + (cls || ''); }
+function paint(r) {
+  tile('tI', 'vI', f(r.amps, 2), r.amps > limits.iMax ? 'bad' : '');
+  tile('tV', 'vV', f(r.volts, 2), (r.volts < limits.vMin || r.volts > limits.vMax) ? 'bad' : '');
+  tile('tW', 'vW', f(r.watts, 1), r.watts > limits.pMax ? 'warn' : '');
+  if (r.extra) { $('exLabel').textContent = (EX_LABEL[r.extra.unit] || r.extra.unit) + ':'; $('exVal').textContent = r.extra.value; }
+}
+function addHist(p) { hist.push(p); const cut = p.t - WINDOW; while (hist.length && hist[0].t < cut) hist.shift(); }
+
+// -------- gráfica
+const chart = $('chart');
+function drawChart() {
+  const dpr = window.devicePixelRatio || 1, W = chart.clientWidth, H = chart.clientHeight;
+  if (chart.width !== Math.round(W * dpr)) { chart.width = Math.round(W * dpr); chart.height = Math.round(H * dpr); }
+  const g = chart.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+  if (hist.length < 2) return;
+  const tEnd = Math.max(hist[hist.length - 1].t, Date.now() - 1500), T = WINDOW, pad = 6;
+  const rng = (key, lo, hi) => { let a = Math.min(lo, ...hist.map(p => p[key])), b = Math.max(hi, ...hist.map(p => p[key])); const m = (b - a) * 0.1 || 0.5; return [a - m, b + m]; };
+  const [v0, v1] = rng('volts', limits.vMin, limits.vMax), [i0, i1] = rng('amps', 0, Math.max(0.5, limits.iMax));
+  const X = t => W - ((tEnd - t) / T) * W, Yv = v => H - pad - (v - v0) / (v1 - v0) * (H - 2 * pad), Yi = i => H - pad - (i - i0) / (i1 - i0) * (H - 2 * pad);
+  g.strokeStyle = 'rgba(248,113,113,.5)'; g.setLineDash([4, 4]); g.lineWidth = 1;
+  [limits.vMin, limits.vMax].forEach(v => { g.beginPath(); g.moveTo(0, Yv(v)); g.lineTo(W, Yv(v)); g.stroke(); });
+  g.setLineDash([]); g.lineWidth = 2;
+  const line = (fy, color, key) => { g.strokeStyle = color; g.beginPath(); hist.forEach((p, k) => { const x = X(p.t), y = fy(p[key]); k ? g.lineTo(x, y) : g.moveTo(x, y); }); g.stroke(); };
+  line(Yv, '#60a5fa', 'volts'); line(Yi, '#fb923c', 'amps');
+}
+setInterval(drawChart, 500);
+window.addEventListener('resize', drawChart);
+
+// -------- eventos, sonido, voz
+function addLog(e) {
+  if (!logCount) $('log').textContent = '';
+  logCount++;
+  const d = document.createElement('div'), t = document.createElement('span'), m = document.createElement('span');
+  t.className = 't'; t.textContent = hhmmss(e.t); m.className = e.severity; m.textContent = e.text;
+  d.append(t, m); $('log').prepend(d); while ($('log').children.length > 100) $('log').lastChild.remove();
+}
+let bannerTimer = null;
+function banner(e) {
+  const b = $('banner'); b.className = 'banner show' + (e.severity === 'warning' ? ' warn' : '');
+  $('bannerText').textContent = (e.severity === 'critical' ? '🚨 ' : '⚠️ ') + e.text + ' (' + hhmmss(e.t) + ')';
+  clearTimeout(bannerTimer); bannerTimer = setTimeout(() => { b.className = 'banner'; }, 20000);
+}
+$('banner').onclick = () => { $('banner').className = 'banner'; };
+function beep(sev) {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext; if (!actx) actx = new AC(); if (actx.state === 'suspended') actx.resume();
+    const n = sev === 'critical' ? 4 : 2;
+    for (let i = 0; i < n; i++) { const o = actx.createOscillator(), g = actx.createGain(), t0 = actx.currentTime + i * 0.25; o.type = 'square'; o.frequency.value = i % 2 ? 660 : 880; o.connect(g); g.connect(actx.destination); g.gain.setValueAtTime(0.25, t0); g.gain.setValueAtTime(0.0001, t0 + 0.18); o.start(t0); o.stop(t0 + 0.2); }
+  } catch (e) {}
+}
+function speak(t) { try { speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(t); u.lang = 'es-MX'; speechSynthesis.speak(u); } catch (e) {} }
+$('optSnd').onchange = (e) => { sndOn = e.target.checked; if (sndOn) { beep('warning'); } };
+function onEvents(list, live) {
+  list.forEach(addLog);
+  if (!live || !list.length) return;
+  const e = list.find(x => x.severity === 'critical') || list[0];
+  if (e.type !== 'info') banner(e);
+  if (sndOn && e.type !== 'info') { beep(e.severity); setTimeout(() => speak(list.slice(0, 2).map(x => x.speak || x.text).join(' ')), 1100); }
+}
+
+// -------- conexión
+const CONN_TXT = { conectando: ['conectando…', 'warn'], conectado: ['conectado', 'ok'], desconectado: ['reconectando…', 'warn'], 'sin-servidor': ['sin servidor de señal (revisa internet)', 'bad'], 'sin-respuesta': ['sin respuesta del celular…', 'warn'], 'celular-no-disponible': ['celular no disponible: ¿app abierta y compartiendo?', 'warn'], 'sin-peerjs': ['error: falta PeerJS', 'bad'] };
+function setConn(s) { const [t, c] = CONN_TXT[s] || [s, '']; $('conn').textContent = t; $('conn').className = 'pill ' + c; if (s === 'desconectado') { $('phone').textContent = 'celular: --'; } }
+const seenKeys = new Set();
+const r = AmpRemote.view(code, {
+  onStatus: setConn,
+  onMessage(m) {
+    if (m.type === 'hello') {
+      if (m.limits) Object.assign(limits, m.limits);
+      hist = (m.hist || []).map(p => ({ t: p.t, volts: p.volts, amps: p.amps, watts: p.watts }));
+      if (m.reading) { paint(m.reading); lastT = Date.now(); }
+      $('log').innerHTML = ''; logCount = 0; seenKeys.clear();
+      (m.events || []).forEach(e => { addLog(e); seenKeys.add(e.t + e.text); });
+      if (!logCount) $('log').innerHTML = '<div class="note">Sin eventos todavía.</div>';
+      $('videoNote').textContent = m.video ? '' : 'El video no está disponible (cámara apagada o video desactivado en el celular).';
+    } else if (m.type === 'reading') {
+      lastT = Date.now(); paint(m); addHist({ t: m.t, volts: m.volts, amps: m.amps, watts: m.watts });
+      if (m.stats) { $('sVmin').textContent = f(m.stats.vMin, 2); $('sVmax').textContent = f(m.stats.vMax, 2); $('sImax').textContent = f(m.stats.iMax, 2); $('sPmax').textContent = f(m.stats.pMax, 1); }
+    } else if (m.type === 'events') { onEvents(m.events, true);
+    } else if (m.type === 'limits') { Object.assign(limits, m.limits); drawChart();
+    } else if (m.type === 'status') { $('phone').textContent = 'celular: ' + m.text; $('phone').className = 'pill ' + (m.cls || '');
+    } else if (m.type === 'novideo') { $('videoNote').textContent = 'La cámara del celular no está encendida o el video está desactivado.'; }
+  },
+  onStream(s) {
+    const v = $('video');
+    if (s) { v.srcObject = s; v.style.display = 'block'; v.play().catch(() => {}); $('videoNote').textContent = ''; }
+    else { v.srcObject = null; v.style.display = 'none'; }
+  },
+});
+$('btnVideo').onclick = () => {
+  videoOn = !videoOn; r.requestVideo(videoOn);
+  $('btnVideo').textContent = videoOn ? '⏹ Ocultar video' : '🎥 Ver video de la cámara';
+  if (!videoOn) { $('video').style.display = 'none'; $('video').srcObject = null; } else $('videoNote').textContent = 'Pidiendo video al celular…';
+};
+setInterval(() => {
+  if (!lastT) return; const s = (Date.now() - lastT) / 1000;
+  $('age').textContent = s < 1.5 ? 'ahora' : 'hace ' + s.toFixed(0) + ' s';
+  if (s > 6) { $('conn').textContent = 'sin datos nuevos (' + s.toFixed(0) + ' s)'; $('conn').className = 'pill warn'; }
+}, 1000);
+})();
+</script>
+</body>
+</html>

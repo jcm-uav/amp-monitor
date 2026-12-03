@@ -63,3 +63,11 @@ node test/e2e.js         # navegador real con cámara simulada (requiere Playwri
 - El borde del recuadro verde/amarillo es solo guía visual; no afecta a la lectura.
 - Un pico más corto que el refresco de la LCD (~0,3–0,5 s) solo se ve vía `Ap`/`Wp`/`Vm`.
 - Si la NicePower entra en límite de 1 A, el voltaje se hundirá al arrancar el motor: la app lo avisará.
+
+## Vista remota (ver desde la computadora)
+
+1. En el celular abre **📡 Vista remota** y activa *Compartir lecturas en vivo*.
+2. Copia o envía el enlace (`viewer.html#código`) y ábrelo en el navegador de la computadora.
+3. Verás voltaje, corriente, potencia, gráfica de 5 min y alertas (con sonido/voz opcional en la computadora). El botón *Ver video* muestra la cámara del celular.
+
+Notas: usa WebRTC (PeerJS, señalización en su nube pública); el enlace es un código secreto, genera uno nuevo si se filtra. No hay servidor TURN: en algunas redes celulares/corporativas la conexión directa puede fallar; lo más fiable es celular y computadora en la misma Wi-Fi. Mantén la app abierta y la pantalla encendida. Pruebas: `node test/e2e_remote.js`.
